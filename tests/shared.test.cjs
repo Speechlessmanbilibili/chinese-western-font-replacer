@@ -66,13 +66,13 @@ test("正文原位替换与后备补充保留原字体顺序，中文衬线阻�
   assert.equal(S.chineseFamilies('"Microsoft YaHei", Arial', { cjkMode: "off" }), '"Microsoft YaHei", Arial');
 });
 
-test("正文组在原位置沿用标点，西文前置可多项或留空，原有前置字体继续优先", () => {
+test("正文组带入标点时在非衬线非等宽声明中绝对前置，西文前置可多项或留空，衬线首项继续优先", () => {
   const options = { punctuationTargets: [], cjkTargets: ["Custom Body", "-apple-system-body"], cjkWesternFont: "Arial, Helvetica Neue" };
   for (const [value, expected] of [
     ["Custom Body", ["shared punctuation font", "arial", "local replacement font 1", "helvetica neue", "local replacement font 2", "pingfang ui sc", "local replacement font 3", "pingfang sc"]],
     ["-apple-system-body", ["shared punctuation font", "arial", "local replacement font 1", "helvetica neue", "local replacement font 2", "pingfang ui sc", "local replacement font 3", "pingfang sc"]],
     ['"Times New Roman", -apple-system-body', ["times new roman", "shared punctuation font", "arial", "local replacement font 1", "helvetica neue", "local replacement font 2", "pingfang ui sc", "local replacement font 3", "pingfang sc"]],
-    ["Unlisted", ["unlisted", "shared punctuation font", "arial", "local replacement font 1", "helvetica neue", "local replacement font 2", "pingfang ui sc", "local replacement font 3", "pingfang sc"]]
+    ["Unlisted", ["shared punctuation font", "unlisted", "arial", "local replacement font 1", "helvetica neue", "local replacement font 2", "pingfang ui sc", "local replacement font 3", "pingfang sc"]]
   ]) assert.deepEqual([...S.familyList(S.prepend(value, options))].map(S.familyName), expected);
   assert.deepEqual([...S.familyList(S.prepend("Custom Body", { ...options, cjkWesternFont: "" }))].map(S.familyName), ["shared punctuation font", "pingfang ui sc", "local replacement font 1", "pingfang sc"]);
   assert.deepEqual([...S.familyList(S.prepend("Custom Body", { ...options, groups: [] }))].map(S.familyName), ["arial", "local replacement font 1", "helvetica neue", "local replacement font 2", "pingfang ui sc", "local replacement font 3", "pingfang sc"]);
@@ -214,11 +214,57 @@ test("标点按原字体名称标签筛选，变量名称与替换后的字体�
     assert.equal(S.hasSans(value), false, value);
     assert.equal(S.prepend(value, options), value, value);
   }
-  assert.equal(S.prepend('Custom', { cjkFont: 'Fake Sans' }), 'Custom, "Shared Punctuation Font", "SF Pro Text", "Local Replacement Font 1", "Fake Sans", "Local Replacement Font 2"');
+  assert.equal(S.prepend('Custom', { cjkFont: 'Fake Sans' }), '"Shared Punctuation Font", Custom, "SF Pro Text", "Local Replacement Font 1", "Fake Sans", "Local Replacement Font 2"');
+  assert.equal(S.prepend('Custom', { cjkMode: "off", cjkFont: 'Fake Sans' }), 'Custom');
   assert.equal(S.prepend('var(--a, var(--b, Arial, sans-serif))', options), 'var(--a,var(--b,"Shared Punctuation Font", Arial, sans-serif))');
   assert.equal(S.prepend('"Noto Sans SC", serif', { ...options, replaceSerif: true }).startsWith(S.prefix), true);
   assert.equal(S.hasSans('Arial', { punctuationTargets: [] }), false);
   assert.ok(!S.prepend('"Times New Roman", sans-serif', { ...options, replaceSerif: true }).includes('Shared Punctuation Font'));
+});
+
+test("正文带入共用标点时绝对前置并去重，衬线与等宽代码字体保持原顺序", () => {
+  const deepseek = 'quote-cjk-patch, Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+  const lifted = S.prepend(deepseek, {});
+  assert.ok(lifted.startsWith('"Shared Punctuation Font", quote-cjk-patch, Inter,'));
+  assert.equal(lifted.split("Shared Punctuation Font").length - 1, 1);
+  assert.equal(S.prepend(lifted, {}), lifted);
+  assert.equal(S.prepend(deepseek, { cjkMode: "off" }), deepseek);
+  const multi = S.prepend('quote-cjk-patch, Inter, system-ui', { font: "Courier New, Arial" });
+  assert.ok(multi.startsWith('"Shared Punctuation Font", "Shared Punctuation Font 2", quote-cjk-patch, Inter,'));
+  assert.equal(multi.split("Shared Punctuation Font").length - 1, 2);
+  assert.equal(S.prepend(multi, { font: "Courier New, Arial" }), multi);
+  assert.ok(S.prepend('var(--a, quote-cjk-patch, Inter, system-ui)', {}).startsWith('var(--a,"Shared Punctuation Font", quote-cjk-patch, Inter,'));
+  for (const code of [
+    'Consolas, Monaco, "Andale Mono", "Ubuntu Mono", monospace',
+    'Menlo, Monaco, Consolas, "Cascadia Mono", "DejaVu Sans Mono", "JetBrains Mono", "Fira Code", Courier, monospace',
+    '"DejaVu Sans Mono", monospace',
+    '"Noto Sans Mono", sans-serif',
+    '"Source Code Pro", ui-monospace',
+    'SFMono-Regular, Menlo, monospace'
+  ]) {
+    assert.equal(S.hasMonospace(code), true, code);
+    assert.equal(S.hasSans(code), false, code);
+    const out = S.prepend(code, {});
+    assert.ok(!out.startsWith(S.prefix), code);
+    assert.ok(out.includes('"Shared Punctuation Font"'), code);
+  }
+  for (const nonMono of ['"Arial Unicode MS"', '"Encode Sans"', 'Montserrat', 'quote-cjk-patch, Inter']) {
+    assert.equal(S.hasMonospace(nonMono), false, nonMono);
+  }
+  for (const serif of [
+    'Georgia, sans-serif',
+    '"Times New Roman", sans-serif',
+    '"Adobe Caslon Pro", system-ui',
+    '"Source Serif 4", sans-serif',
+    'ui-serif, sans-serif'
+  ]) {
+    assert.equal(S.hasSerifFamily(serif), true, serif);
+    const out = S.prepend(serif, {});
+    assert.ok(!out.startsWith(S.prefix), serif);
+    assert.ok(out.includes('"Shared Punctuation Font"'), serif);
+  }
+  assert.equal(S.prepend('var(--a, Consolas, monospace)', {}, false), 'var(--a, Consolas, monospace)');
+  assert.ok(S.prepend('var(--a, Consolas, monospace)', {}).startsWith('var(--a, Consolas, monospace), "Shared Punctuation Font",'));
 });
 
 test("衬线字体保留完整范围，中文同码标点独立提取", () => {

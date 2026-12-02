@@ -199,7 +199,7 @@ test("正文名单原位替换，Song/SimHei 保留，未命中在最后追加�
   assert.equal(names[3], '"Shared Punctuation Font", ' + bodyFontGroup + ', Arial');
   assert.equal(names[4], '"Shared Punctuation Font", "HarmonyOS Sans", Arial, ' + bodyFontGroup);
   assert.equal(names[5], '"Shared Punctuation Font", HarmonyOS_Sans, Arial, ' + bodyFontGroup);
-  assert.equal(names[6], '"PingFang TC", "PingFang HK", "Microsoft JhengHei", "Noto Sans TC", "Source Han Sans TW", Arial, "Shared Punctuation Font", ' + bodyFontGroup);
+  assert.equal(names[6], '"Shared Punctuation Font", "PingFang TC", "PingFang HK", "Microsoft JhengHei", "Noto Sans TC", "Source Han Sans TW", Arial, ' + bodyFontGroup);
   await splitFonts(page, "#a", "Arial");
   assert.deepEqual(await fonts(page, "#d"), chineseReference);
   await page.locator("#d").evaluate(x => { x.textContent = "ABC中文"; });
@@ -671,6 +671,84 @@ test("真实弹窗编辑显式默认端口规则，不新增低优先级同域�
     const rules = await page.evaluate(async () => (await chrome.storage.local.get("settings")).settings.siteRules);
     assert.equal(rules.length, 1); assert.equal(rules[0].domain, "example.com:443"); assert.equal(rules[0].action, "on");
   } finally { await page.close(); await popup.close(); }
+});
+
+test("DeepSeek 前置引号补丁与自定义西文栈绝对前置标点，等宽代码与衬线保留原顺序", async () => {
+  const worker = context.serviceWorkers()[0], saved = await worker.evaluate(async () => (await chrome.storage.local.get("settings")).settings);
+  try {
+    await worker.evaluate(() => chrome.storage.local.set({ settings: { enabled: true, font: "Courier New", groups: ["quotes"], cjkMode: "replace", cjkFont: "PingFang UI SC", cjkWesternFont: "SF Pro Text", siteRules: [] } }));
+    const page = await pageFor("deepseek-quote-patch", `<style>
+      @font-face { font-family: quote-cjk-patch; src: local("Times New Roman"); unicode-range: U+2018-2019, U+201C-201D; }
+      :root {
+        --dsw-font-family: "quote-cjk-patch", "Arial", system-ui, -apple-system, sans-serif;
+        --latin-only: "quote-cjk-patch", "Arial";
+        --ds-font-family-code: Consolas, Monaco, "DejaVu Sans Mono", monospace;
+        --mid: "Microsoft YaHei";
+      }
+      @property --reg-latin { syntax: "*"; inherits: false; initial-value: quote-cjk-patch, Arial; }
+      #ds-body { font-family: var(--dsw-font-family); }
+      #ds-latin { font-family: var(--latin-only); }
+      #ds-skip { font-family: "Missing Inter", Arial, system-ui, sans-serif; }
+      #ds-code { font-family: var(--ds-font-family-code); }
+      #ds-code-inline { font-family: Consolas, Monaco, monospace; }
+      #ds-serif { font-family: Georgia, sans-serif; }
+      #ds-mid { font-family: quote-cjk-patch, Arial, var(--mid), sans-serif; }
+      #ds-reg { font-family: var(--reg-latin); }
+    </style>
+    <p id=ds-body>ABC“”</p>
+    <p id=ds-latin>ABC“”</p>
+    <p id=ds-skip>ABC“”</p>
+    <p id=ds-code>ABC“”</p>
+    <p id=ds-code-cn style="font-family:'Missing Mono'">中文</p>
+    <p id=ds-code-inline>ABC“”</p>
+    <p id=ds-serif>ABC“”</p>
+    <p id=ds-mid>ABC“”</p>
+    <p id=ds-reg>ABC“”</p>`);
+    await configured(page);
+    await page.waitForFunction(() => getComputedStyle(document.getElementById("ds-body")).fontFamily.startsWith('"Shared Punctuation Font"'));
+    await page.waitForFunction(() => getComputedStyle(document.getElementById("ds-reg")).fontFamily.startsWith('"Shared Punctuation Font"'));
+    for (const selector of ["#ds-body", "#ds-latin", "#ds-skip", "#ds-mid", "#ds-reg"]) {
+      await splitFonts(page, selector, "Arial");
+    }
+    const skipFamily = await page.locator("#ds-skip").evaluate(node => getComputedStyle(node).fontFamily);
+    assert.ok(skipFamily.startsWith('"Shared Punctuation Font", "Missing Inter", Arial,'));
+    assert.equal(skipFamily.split("Shared Punctuation Font").length - 1, 1);
+    for (const selector of ["#ds-code", "#ds-code-inline"]) {
+      const family = await page.locator(selector).evaluate(node => getComputedStyle(node).fontFamily);
+      assert.ok(family.startsWith("Consolas,"), selector + ": " + family);
+      assert.ok(family.includes('"Shared Punctuation Font"'), selector + ": " + family);
+      assert.deepEqual(await fonts(page, selector), [{ family: "Consolas", glyphs: 5 }]);
+    }
+    assert.ok((await page.locator("#ds-code-cn").evaluate(node => getComputedStyle(node).fontFamily)).startsWith('"Missing Mono", "Shared Punctuation Font",'));
+    assert.deepEqual(await fonts(page, "#ds-code-cn"), chineseReference);
+    assert.ok((await page.locator("#ds-serif").evaluate(node => getComputedStyle(node).fontFamily)).startsWith("Georgia,"));
+    await splitFonts(page, "#ds-serif", "Georgia");
+    // 变量在无衬线、等宽与衬线之间动态切换时同步更新前置状态。
+    await page.evaluate(() => document.documentElement.style.setProperty("--dsw-font-family", "Consolas, monospace"));
+    await page.waitForFunction(() => getComputedStyle(document.getElementById("ds-body")).fontFamily.startsWith("Consolas,"));
+    assert.deepEqual(await fonts(page, "#ds-body"), [{ family: "Consolas", glyphs: 5 }]);
+    await page.evaluate(() => document.documentElement.style.setProperty("--dsw-font-family", "Georgia, sans-serif"));
+    await page.waitForFunction(() => getComputedStyle(document.getElementById("ds-body")).fontFamily.startsWith("Georgia,"));
+    await splitFonts(page, "#ds-body", "Georgia");
+    await page.evaluate(() => document.documentElement.style.setProperty("--dsw-font-family", '"quote-cjk-patch", "Arial", system-ui'));
+    await page.waitForFunction(() => getComputedStyle(document.getElementById("ds-body")).fontFamily.startsWith('"Shared Punctuation Font"'));
+    await splitFonts(page, "#ds-body", "Arial");
+    // 非首项变量切为宋体或等宽代码字体时阻断标点前置。
+    await page.evaluate(() => document.documentElement.style.setProperty("--mid", "SimSun"));
+    await page.waitForFunction(() => !getComputedStyle(document.getElementById("ds-mid")).fontFamily.includes('"Shared Punctuation Font"'));
+    assert.deepEqual(await fonts(page, "#ds-mid"), [{ family: "Arial", glyphs: 3 }, { family: "Times New Roman", glyphs: 2 }]);
+    await page.evaluate(() => document.documentElement.style.setProperty("--mid", "Consolas, monospace"));
+    await page.waitForFunction(() => !getComputedStyle(document.getElementById("ds-mid")).fontFamily.startsWith('"Shared Punctuation Font"'));
+    assert.deepEqual(await fonts(page, "#ds-mid"), [{ family: "Arial", glyphs: 3 }, { family: "Times New Roman", glyphs: 2 }]);
+    await page.evaluate(() => document.documentElement.style.setProperty("--mid", '"Microsoft YaHei"'));
+    await page.waitForFunction(() => getComputedStyle(document.getElementById("ds-mid")).fontFamily.startsWith('"Shared Punctuation Font"'));
+    await splitFonts(page, "#ds-mid", "Arial");
+    // 停用后完整恢复原声明并清理所有辅助变量。
+    await worker.evaluate(async () => { const { settings } = await chrome.storage.local.get("settings"); await chrome.storage.local.set({ settings: { ...settings, enabled: false } }); });
+    await page.waitForFunction(() => [...document.fonts].every(face => !face.family.includes("Shared Punctuation Font")));
+    assert.equal(await page.evaluate(() => [...document.styleSheets[0].cssRules].some(rule => rule.style && [...rule.style].some(name => name.startsWith("--spf-head-")))), false);
+    assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue("--dsw-font-family")), '"quote-cjk-patch", "Arial", system-ui');
+  } finally { await worker.evaluate(settings => chrome.storage.local.set({ settings }), saved); }
 });
 
 test("页面没有扩展运行错误", () => { assert.deepEqual(errors, []); });

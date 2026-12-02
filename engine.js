@@ -50,22 +50,44 @@
   const blockedFont = cssString(headPrefix + "no-body-font");
   const blockKey = name => "\0" + name;
   const blockName = name => headName(blockKey(name));
-  function blockedFallback(value, fallback = "") {
+  // 首项变量需要把正文带入的标点提升到最前面时，使用独立镜像键，避免影响同变量的衬线或等宽声明。
+  const liftKey = name => "\x01" + name;
+  const liftName = name => headName(liftKey(name));
+  // 非首项变量引用需要在运行时判断衬线与等宽阻断时，使用独立阻断镜像键。
+  const punctBlockKey = name => "\x02" + name;
+  const punctBlockName = name => headName(punctBlockKey(name));
+  function blockedFallback(value, fallback = "", target = blockName) {
     const names = [...SPF.variableReferences(value)];
-    return names.reduceRight((tail, name) => "var(" + blockName(name) + (tail ? ", " + tail : "") + ")", fallback);
+    return names.reduceRight((tail, name) => "var(" + target(name) + (tail ? ", " + tail : "") + ")", fallback);
   }
   function blockValue(value) {
     if (SPF.hasChineseNonSans(value) || config.replaceSerif && SPF.hasSerif(value)) return blockedFont;
     return blockedFallback(value) || "initial";
   }
-  function fontValue(value, punctuation = true, append = true) {
+  function punctBlockValue(value) {
+    if (SPF.skipLeadingPunctuation(value)) return blockedFont;
+    return blockedFallback(value, "", punctBlockName) || "initial";
+  }
+  function fontValue(value, punctuation = true, append = true, forceLift = false) {
     const references = SPF.variableReferences(value);
     const directBlock = SPF.hasChineseNonSans(value) || config.replaceSerif && SPF.hasSerif(value);
     const conditional = references.size && !directBlock && config.cjkMode !== "off";
     const preserve = directBlock || (conditional ? (original, replacement) => blockedFallback(value, replacement) + ", " + original : false);
     const plain = SPF.chineseFamilies(value, config, false, preserve);
     const needsTail = append && conditional && SPF.chineseFamilies(value, config, true, preserve) !== plain;
-    let result = punctuation ? SPF.prepend(value, config, append && !conditional, preserve, headName) : plain;
+    const faces = punctuation ? SPF.punctuationFaces(config) : [];
+    const directSkip = SPF.skipLeadingPunctuation(value);
+    const hasLeading = Boolean(SPF.leadingVariable(value));
+    const willBodyLift = Boolean(faces.length) && config.cjkMode !== "off" && !directSkip && (forceLift || needsTail || plain !== value);
+    // 含非首项变量引用时通过专用阻断变量在运行时决定是否前置，避免静态误判衬线或等宽变量。
+    const conditionalPunctLift = willBodyLift && Boolean(references.size) && !hasLeading && !SPF.hasSans(value, config);
+    const mirror = (name, lift) => lift ? liftName(name) : headName(name);
+    const liftMode = conditionalPunctLift ? false : willBodyLift ? "force" : true;
+    let result = punctuation ? SPF.prepend(value, config, append && !conditional, preserve, mirror, liftMode) : plain;
+    if (conditionalPunctLift) {
+      const head = [...new Set(faces.map(face => cssString(face.family)))].join(", ");
+      result = blockedFallback(value, head, punctBlockName) + ", " + result;
+    }
     if (needsTail) {
       result += ", " + blockedFallback(value, SPF.bodyFontFamilies(config));
     }
@@ -99,13 +121,15 @@
     }
     return result;
   }
-  function updatePropertyAliases(headReferences, references) {
+  function updatePropertyAliases(headReferences, liftHeadReferences, references, punctBlockReferences) {
     const output = [];
     for (const [name, definitions] of propertyDefinitions) for (const entry of definitions.variants) {
       const universal = entry.syntax === "*";
       for (const [needed, alias, value, syntax] of [
-        [headReferences.has(name), headName(name), entry.initialValue == null ? null : universal ? fontValue(entry.initialValue, true, false) : entry.initialValue, entry.syntax === "*" ? "*" : entry.syntax],
-        [references.has(name), blockName(name), entry.initialValue == null ? null : blockValue(entry.initialValue), "*"]
+        [headReferences.has(name), headName(name), entry.initialValue == null ? null : universal ? fontValue(entry.initialValue, true, false, false) : entry.initialValue, entry.syntax === "*" ? "*" : entry.syntax],
+        [liftHeadReferences.has(name), liftName(name), entry.initialValue == null ? null : universal ? fontValue(entry.initialValue, true, false, true) : entry.initialValue, entry.syntax === "*" ? "*" : entry.syntax],
+        [references.has(name), blockName(name), entry.initialValue == null ? null : blockValue(entry.initialValue), "*"],
+        [punctBlockReferences.has(name), punctBlockName(name), entry.initialValue == null ? null : punctBlockValue(entry.initialValue), "*"]
       ]) {
         if (!needed) continue;
         let css = "@property " + alias + " { syntax: " + cssString(syntax) + "; inherits: " + entry.inherits + ";"
@@ -219,7 +243,10 @@
     propertyDefinitions = collectProperties();
     const references = new Set();
     const headReferences = new Set();
+    const liftHeadReferences = new Set();
+    const punctBlockReferences = new Set();
     const punctuationEnabled = Boolean(SPF.unicodeRange(config));
+    const liftEnabled = punctuationEnabled && config.cjkMode !== "off";
     const headGraph = new Map();
     const graph = new Map();
     const rootInline = document.documentElement?.style;
@@ -233,8 +260,20 @@
       return style.getPropertyPriority(name) !== "important" || rootInline.getPropertyPriority(name) === "important";
     }
     for (const [style, source] of variableSources) {
-      for (const name of SPF.variableReferences(originalFont(style))) references.add(name);
-      if (punctuationEnabled) for (const name of SPF.firstVariableReferences(originalFont(style))) headReferences.add(name);
+      const font = originalFont(style);
+      const refs = SPF.variableReferences(font);
+      for (const name of refs) references.add(name);
+      if (punctuationEnabled) {
+        const leading = SPF.firstVariableReferences(font);
+        if (liftEnabled && !SPF.skipLeadingPunctuation(font)) {
+          for (const name of leading) liftHeadReferences.add(name);
+          if (refs.size && !leading.size && !SPF.hasSans(font, config)) {
+            for (const name of refs) punctBlockReferences.add(name);
+          }
+        } else {
+          for (const name of leading) headReferences.add(name);
+        }
+      }
       for (const name of source.variables) {
         if (overriddenAtRoot(style, name)) continue;
         if (!graph.has(name)) graph.set(name, new Set());
@@ -243,21 +282,39 @@
         for (const next of SPF.firstVariableReferences(originalVariable(style, name))) headGraph.get(name).add(next);
       }
     }
-    const queue = [...references];
-    for (let i = 0; i < queue.length; i++) for (const next of graph.get(queue[i]) || []) {
-      if (!references.has(next)) { references.add(next); queue.push(next); }
-    }
+    const propagate = (set, edges) => {
+      const queue = [...set];
+      for (let i = 0; i < queue.length; i++) for (const next of edges.get(queue[i]) || []) {
+        if (!set.has(next)) { set.add(next); queue.push(next); }
+      }
+    };
+    propagate(references, graph);
     trackedVariables = references;
-    const headQueue = [...headReferences];
-    for (let i = 0; i < headQueue.length; i++) {
-      for (const next of headGraph.get(headQueue[i]) || []) {
-        if (!headReferences.has(next)) { headReferences.add(next); headQueue.push(next); }
+    propagate(liftHeadReferences, headGraph);
+    if (liftHeadReferences.size) {
+      for (const [style, source] of variableSources) for (const name of source.variables) {
+        if (!liftHeadReferences.has(name)) continue;
+        const original = originalVariable(style, name);
+        if (SPF.skipLeadingPunctuation(original)) {
+          for (const next of SPF.firstVariableReferences(original)) headReferences.add(next);
+        } else if (!SPF.leadingVariable(original) && !SPF.hasSans(original, config)) {
+          for (const next of SPF.variableReferences(original)) punctBlockReferences.add(next);
+        }
       }
     }
+    propagate(headReferences, headGraph);
+    propagate(punctBlockReferences, graph);
     for (const name of headReferences) headName(name);
-    updatePropertyAliases(headReferences, config.cjkMode !== "off" ? references : new Set());
+    for (const name of liftHeadReferences) liftName(name);
+    for (const name of punctBlockReferences) punctBlockName(name);
+    updatePropertyAliases(headReferences, liftHeadReferences, config.cjkMode !== "off" ? references : new Set(), punctBlockReferences);
     for (const [style, source] of variableSources) {
-      const neededMirrors = new Set(source.variables.flatMap(name => [...(headReferences.has(name) ? [name] : []), ...(config.cjkMode !== "off" && references.has(name) ? [blockKey(name)] : [])]));
+      const neededMirrors = new Set(source.variables.flatMap(name => [
+        ...(headReferences.has(name) ? [name] : []),
+        ...(liftHeadReferences.has(name) ? [liftKey(name)] : []),
+        ...(config.cjkMode !== "off" && references.has(name) ? [blockKey(name)] : []),
+        ...(punctBlockReferences.has(name) ? [punctBlockKey(name)] : [])
+      ]));
       releaseMirrors(style, neededMirrors);
       for (const [name, saved] of variableSnapshots.get(style) || []) if (!references.has(name)) {
         if (style.getPropertyValue(name) === saved.modified) {
@@ -287,9 +344,14 @@
       }
       // 辅助声明与原变量处于相同位置，浏览器负责作用域、继承、媒体和交互状态。
       for (const key of neededMirrors) {
-        const blocked = key.startsWith("\0"), name = blocked ? key.slice(1) : key;
+        const prefixCode = key.charCodeAt(0);
+        const blocked = prefixCode === 0, lifted = prefixCode === 1, punctBlocked = prefixCode === 2;
+        const name = blocked || lifted || punctBlocked ? key.slice(1) : key;
         const original = originalVariable(style, name), definition = propertyDefinitions.get(name);
-        const modified = blocked ? blockValue(original) : definition && definition.syntax !== "*" ? original : fontValue(original, true, false);
+        const modified = blocked ? blockValue(original)
+          : punctBlocked ? punctBlockValue(original)
+          : definition && definition.syntax !== "*" ? original
+          : fontValue(original, true, false, lifted);
         const target = headName(key), priority = style.getPropertyPriority(name);
         const current = style.getPropertyValue(target);
         if (!mirrorSnapshots.has(style)) mirrorSnapshots.set(style, new Map());

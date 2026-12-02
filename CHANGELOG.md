@@ -2,6 +2,12 @@
 
 根据 Git 提交、版本标签及 GitHub Release 记录整理。版本标题链接到对应 Release，日期采用首次发布时的北京时间；同版本安装包的后续更新另行标注日期。
 
+## [v1.7.1](https://github.com/Speechlessmanbilibili/chinese-western-font-replacer/releases/tag/v1.7.1)（2026-12-02）
+
+- 非衬线且非等宽代码声明带入 `Shared Punctuation Font` 时，将其绝对前置到 `font-family` 列表首位并去重，适配 DeepSeek 官网的 `quote-cjk-patch` 等前置引号替换字体及自定义西文字体栈。
+- 沿用衬线跳过规则，保留衬线体、宋体、楷体、衬线组合及 `monospace`、`Consolas` 等代码等宽字体的原有标点位置，不将 `Shared Punctuation Font` 前置到衬线或等宽字体之前。
+- 为 CSS 字体变量与 `@property` 增加独立的前置与阻断镜像，支持无衬线、衬线和等宽代码字体间的动态切换并在停用后完整清理。
+
 ## [v1.7.0](https://github.com/Speechlessmanbilibili/chinese-western-font-replacer/releases/tag/v1.7.0)（2026-11-20）
 
 - 衬线组合分别替换 `Times New Roman` 和 `宋体`/`SimSun`：前者使用西文字体，后者自动加入中文同码标点、西文字体与中文字体。

@@ -56,6 +56,29 @@
   const KAI_FONTS = new Set([
     "KaiTi", "KaiTi_GB2312", "STKaiti", "Kaiti SC", "楷体", "楷体_GB2312", "华文楷体", "楷体-简"
   ].map(x => x.toLowerCase()));
+  // 等宽代码字体名单与名称模式；命中后保持正文标点在后备位置，不前置到等宽字体前。
+  const MONOSPACE_FONTS = new Set([
+    "monospace", "ui-monospace",
+    "consolas", "menlo", "monaco", "courier", "courier new",
+    "cousine", "inconsolata", "hack", "iosevka", "lucida console",
+    "fixedsys", "terminal", "andale mono", "fira code", "cascadia code",
+    "source code pro", "jetbrains mono", "victor mono", "berkeley mono",
+    "operator mono", "dank mono", "sfmono-regular"
+  ]);
+  const MONOSPACE_PATTERN = /(?:^|[\s_-])(?:mono|monospace|monospaced|sfmono|monaspace|code|console|typewriter|fixedsys|terminal)(?:$|[\s_-])|等宽/i;
+  // 常见西文与通用衬线名称；遵循衬线跳过规则，不将正文组标点提升到衬线字体前。
+  const WESTERN_SERIF_FONTS = new Set([
+    "serif", "ui-serif",
+    "times", "times new roman", "georgia", "cambria", "cambria math",
+    "garamond", "eb garamond", "palatino", "palatino linotype", "book antiqua",
+    "baskerville", "libre baskerville", "didot", "bodoni", "bodoni 72", "bodoni mt",
+    "charter", "constantia", "hoefler text", "century", "century schoolbook",
+    "caslon", "adobe caslon pro", "big caslon", "minion", "minion pro",
+    "merriweather", "playfair display", "lora", "spectral", "newsreader",
+    "crimson text", "crimson pro", "vollkorn", "bitter", "bookman", "bookman old style",
+    "rockwell", "perpetua", "calisto mt", "goudy old style", "sylfaen", "stix", "stix two text",
+    "new york"
+  ]);
   const CHANNEL = "shared-punctuation-font/v1";
   const GROUPS = Object.freeze([
     { id: "quotes", label: "弯引号", chars: "‘’‚‛“”„‟", enabled: true },
@@ -310,9 +333,39 @@
   }
   function isSerifAlias(value) { return /^mixed serif (?:chinese|western|punctuation)(?: [2-9]\d*| 1\d+)?$/.test(familyName(value) || ""); }
   function isSerifTarget(value) { return isGenericSerif(value) || SONG_FONTS.has(familyName(value)) || familyName(value) === "times new roman"; }
+  function isMonospaceName(name) {
+    return name !== null && (MONOSPACE_FONTS.has(name) || MONOSPACE_PATTERN.test(name));
+  }
+  function isWesternSerifPart(part, name) {
+    if (name === null) return false;
+    if (name === "serif") return isGenericSerif(part);
+    return WESTERN_SERIF_FONTS.has(name) || (!/(?:^|[\s_-])sans(?:[\s_-]|$)/i.test(name) && /(?:^|[\s_-])serif(?:$|[\s_-])|衬线/i.test(name));
+  }
+  function inspectFamilyParts(value, match) {
+    const pending = [value];
+    for (let i = 0; i < pending.length; i++) for (const part of familyList(pending[i])) {
+      if (match(part)) return true;
+      const opening = part.indexOf("(");
+      if (opening >= 0 && decodeCSS(part.slice(0, opening).replace(/\/\*[\s\S]*?\*\//g, "").trim()).toLowerCase() === "var" && part.trimEnd().endsWith(")")) {
+        const fallback = familyList(part.slice(opening + 1, part.lastIndexOf(")"))).slice(1).join(",");
+        if (fallback) pending.push(fallback);
+      }
+    }
+    return false;
+  }
+  function hasMonospace(value) {
+    return inspectFamilyParts(value, part => isMonospaceName(familyName(part)));
+  }
+  function hasSerifFamily(value) {
+    return inspectFamilyParts(value, part => isSerifTarget(part) || isSerifAlias(part) || isWesternSerifPart(part, familyName(part)));
+  }
+  // 命中衬线、中文非黑体或等宽代码字体时，不把正文带入的标点字体提升到最前面。
+  function skipLeadingPunctuation(value) {
+    return hasChineseNonSans(value) || hasSerifFamily(value) || hasMonospace(value);
+  }
   function hasSans(value, options) {
     const name = familyName(familyList(value)[0]);
-    return name !== null && (/sans|hei|黑[体體]/i.test(name) || working(options)[WORK].punctuationTargets.has(name));
+    return name !== null && !isMonospaceName(name) && (/sans|hei|黑[体體]/i.test(name) || working(options)[WORK].punctuationTargets.has(name));
   }
   function leadingVariable(value) {
     const part = familyList(value)[0];
@@ -504,29 +557,38 @@
       return value;
     });
   }
-  function prepend(value, options, append = true, preserveSystem = !append, mirror = null) {
+  function liftPunctuation(result, faces) {
+    const names = new Set(faces.map(face => face.family.toLowerCase()));
+    const head = [...new Set(faces.map(face => cssString(face.family)))].join(", ");
+    const rest = familyList(result).filter(part => !names.has(familyName(part))).join(",").trimStart();
+    return rest ? head + ", " + rest : head;
+  }
+  function prepend(value, options, append = true, preserveSystem = !append, mirror = null, lift = true) {
     const family = value.trim();
     if (!family || /^(?:inherit|initial|unset|revert|revert-layer)$/i.test(family) || family.startsWith(prefix)) return value;
     const settings = working(options);
     const faces = punctuationFaces(settings);
     const result = chineseFamilies(value, settings, append, preserveSystem);
     if (!faces.length) return result;
-    // 只依据原字体首项判断；后备字体与替换后新增的名称不参与。
-    if (hasSans(value, settings)) {
-      const names = new Set(faces.map(face => face.family.toLowerCase()));
-      return [...new Set(faces.map(face => cssString(face.family)))].join(", ") + ", " + familyList(result).filter(part => !names.has(familyName(part))).join(",").trimStart();
-    }
+    const names = new Set(faces.map(face => face.family.toLowerCase()));
+    const skip = skipLeadingPunctuation(value);
     const first = leadingVariable(value);
+    const hasInjected = familyList(result).some(part => names.has(familyName(part)));
+    // 命中无衬线首项，或非衬线非等宽声明带入标点字体时，将标点字体提到绝对首位并去重。
+    if (hasSans(value, settings) || (lift && !skip && !first && (hasInjected || lift === "force"))) {
+      return liftPunctuation(result, faces);
+    }
     if (!first) return result;
     const parts = familyList(result);
     const rewritten = leadingVariable(parts[0]);
     if (!rewritten) return result;
-    const name = mirror?.(first.name);
-    const fallback = first.fallback === null ? "" : "," + prepend(first.fallback, settings, false, preserveSystem, mirror);
+    const nextLift = skip ? false : lift === "force" || (lift && hasInjected) ? "force" : lift;
+    const name = mirror?.(first.name, nextLift === "force");
+    const fallback = first.fallback === null ? "" : "," + prepend(first.fallback, settings, false, preserveSystem, mirror, nextLift);
     if (!name && first.fallback === null) return result;
     // 专用变量仅用于首项，其他位置继续使用网站原变量。
     parts[0] = "var(" + (name || parts[0].slice(parts[0].indexOf("(") + 1).split(",")[0].trim()) + fallback + ")";
     return parts.join(",");
   }
-  globalThis.SPF = Object.freeze({ writeSettings, mergeDraft, matchRule, FAMILY, CHINESE_FONTS, SYSTEM_FONTS, DEFAULT_TARGETS, PUNCTUATION_TARGETS, SERIF_SHARED_RANGE, CHANNEL, GROUPS, normalize, normalizeFontAliases, fontAlias, weightRange, normalizeWeight, parseDomain, effective, characters, unicodeRange, cssString, localFontSources, prepend, prefix, familyList, familyName, fontNames, punctuationFaces, serifFaces, fontFaces, hasSans, hasSerif, leadingVariable, firstVariableReferences, hasChineseNonSans, chineseFontFamilies, bodyFontFamilies, chineseFamilies, variableReferences, hasBodyFonts, hasFonts });
+  globalThis.SPF = Object.freeze({ writeSettings, mergeDraft, matchRule, FAMILY, CHINESE_FONTS, SYSTEM_FONTS, DEFAULT_TARGETS, PUNCTUATION_TARGETS, SERIF_SHARED_RANGE, CHANNEL, GROUPS, normalize, normalizeFontAliases, fontAlias, weightRange, normalizeWeight, parseDomain, effective, characters, unicodeRange, cssString, localFontSources, prepend, prefix, familyList, familyName, fontNames, punctuationFaces, serifFaces, fontFaces, hasSans, hasSerif, hasSerifFamily, hasMonospace, skipLeadingPunctuation, leadingVariable, firstVariableReferences, hasChineseNonSans, chineseFontFamilies, bodyFontFamilies, chineseFamilies, variableReferences, hasBodyFonts, hasFonts });
 })();
