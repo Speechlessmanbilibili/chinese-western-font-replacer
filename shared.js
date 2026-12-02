@@ -557,6 +557,101 @@
       return value;
     });
   }
+  const FONT_STYLE_KEYWORDS = new Set(["normal", "italic", "oblique"]);
+  const FONT_STRETCH_KEYWORDS = new Set([
+    "ultra-condensed", "extra-condensed", "condensed", "semi-condensed",
+    "semi-expanded", "expanded", "extra-expanded", "ultra-expanded"
+  ]);
+  const FONT_WEIGHT_KEYWORDS = new Set(["bold", "bolder", "lighter"]);
+  const FONT_SIZE_KEYWORDS = new Set([
+    "xx-small", "x-small", "small", "medium", "large", "x-large", "xx-large", "xxx-large",
+    "smaller", "larger", "math"
+  ]);
+  const FONT_LENGTH_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:%|px|em|rem|ex|rex|cap|rcap|ch|rch|ic|ric|lh|rlh|vw|vh|vi|vb|vmin|vmax|svw|svh|lvw|lvh|dvw|dvh|cm|mm|q|in|pc|pt|cqw|cqh|cqi|cqb|cqmin|cqmax)$/i;
+  const FONT_ANGLE_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:deg|rad|grad|turn)$/i;
+  const FONT_NUMBER_RE = /^\d+(?:\.\d+)?$/;
+  const FONT_MATH_FN_RE = /^(?:calc|min|max|clamp)\(/i;
+  function fontTokens(value) {
+    const tokens = [];
+    for (let i = 0; i < value.length;) {
+      if (/\s/.test(value[i])) { i++; continue; }
+      if (value.startsWith("/*", i)) { const end = value.indexOf("*/", i + 2); i = end < 0 ? value.length : end + 2; continue; }
+      if (value[i] === "/" || value[i] === ",") { tokens.push({ kind: value[i], start: i, end: i + 1, text: value[i] }); i++; continue; }
+      const start = i;
+      let depth = 0, quote = "";
+      while (i < value.length) {
+        if (value[i] === "\\") { i += 2; continue; }
+        if (quote) { if (value[i] === quote) quote = ""; i++; continue; }
+        if (value[i] === '"' || value[i] === "'") { quote = value[i++]; continue; }
+        if (value.startsWith("/*", i)) {
+          if (!depth) break;
+          const end = value.indexOf("*/", i + 2); i = end < 0 ? value.length : end + 2; continue;
+        }
+        if (value[i] === "(") { depth++; i++; continue; }
+        if (value[i] === ")") { if (depth > 0) depth--; i++; if (!depth) break; continue; }
+        if (!depth && (/\s/.test(value[i]) || value[i] === "/" || value[i] === ",")) break;
+        i++;
+      }
+      tokens.push({ kind: "word", start, end: i, text: value.slice(start, i) });
+    }
+    return tokens;
+  }
+  function isFontSizeToken(text) {
+    const lower = decodeCSS(text).toLowerCase();
+    return lower === "0" || FONT_SIZE_KEYWORDS.has(lower) || FONT_LENGTH_RE.test(lower) || FONT_MATH_FN_RE.test(lower);
+  }
+  function isFontPrefixToken(text) {
+    const lower = decodeCSS(text).toLowerCase();
+    if (FONT_STYLE_KEYWORDS.has(lower) || lower === "small-caps" || FONT_WEIGHT_KEYWORDS.has(lower) || FONT_STRETCH_KEYWORDS.has(lower)) return true;
+    if (!FONT_NUMBER_RE.test(lower)) return false;
+    const weight = Number(lower);
+    return weight >= 1 && weight <= 1000;
+  }
+  function isVarToken(text) {
+    const opening = text.indexOf("(");
+    return opening > 0 && decodeCSS(text.slice(0, opening).trim()).toLowerCase() === "var" && text.endsWith(")");
+  }
+  // 拆分含 var() 的 CSS font 简写，识别整段变量引用或前置字号行高与字体列表边界。
+  function splitFontShorthand(value) {
+    if (typeof value !== "string" || !value.trim()) return null;
+    const tokens = fontTokens(value);
+    if (!tokens.length) return null;
+    if (tokens.length === 1 && isVarToken(tokens[0].text)) {
+      const variable = leadingVariable(tokens[0].text);
+      return variable ? { kind: "var", variable } : null;
+    }
+    let sizeIndex = -1;
+    for (let j = 0; j < tokens.length; j++) {
+      if (tokens[j].kind !== "word") break;
+      if (isFontSizeToken(tokens[j].text)) { sizeIndex = j; break; }
+      if (isFontPrefixToken(tokens[j].text)) {
+        if (decodeCSS(tokens[j].text).toLowerCase() === "oblique" && j + 1 < tokens.length && tokens[j + 1].kind === "word" && FONT_ANGLE_RE.test(tokens[j + 1].text)) j++;
+        continue;
+      }
+      if (isVarToken(tokens[j].text)) continue;
+      break;
+    }
+    let familyIndex = -1;
+    if (sizeIndex >= 0) {
+      let i = sizeIndex + 1;
+      if (i < tokens.length && tokens[i].kind === "/") {
+        i++;
+        if (i >= tokens.length || tokens[i].kind !== "word") return null;
+        i++;
+      }
+      familyIndex = i;
+    } else {
+      const slash = tokens.findIndex(token => token.kind === "/");
+      if (slash > 0 && tokens.slice(0, slash).every(token => token.kind === "word" && (isFontPrefixToken(token.text) || isFontSizeToken(token.text) || isVarToken(token.text)))
+          && slash + 1 < tokens.length && tokens[slash + 1].kind === "word") {
+        familyIndex = slash + 2;
+      }
+    }
+    if (familyIndex < 0 || familyIndex >= tokens.length || tokens[familyIndex].kind !== "word") return null;
+    const start = tokens[familyIndex].start;
+    const family = value.slice(start).trim();
+    return family ? { kind: "family", prefix: value.slice(0, start), family } : null;
+  }
   function liftPunctuation(result, faces) {
     const names = new Set(faces.map(face => face.family.toLowerCase()));
     const head = [...new Set(faces.map(face => cssString(face.family)))].join(", ");
@@ -590,5 +685,5 @@
     parts[0] = "var(" + (name || parts[0].slice(parts[0].indexOf("(") + 1).split(",")[0].trim()) + fallback + ")";
     return parts.join(",");
   }
-  globalThis.SPF = Object.freeze({ writeSettings, mergeDraft, matchRule, FAMILY, CHINESE_FONTS, SYSTEM_FONTS, DEFAULT_TARGETS, PUNCTUATION_TARGETS, SERIF_SHARED_RANGE, CHANNEL, GROUPS, normalize, normalizeFontAliases, fontAlias, weightRange, normalizeWeight, parseDomain, effective, characters, unicodeRange, cssString, localFontSources, prepend, prefix, familyList, familyName, fontNames, punctuationFaces, serifFaces, fontFaces, hasSans, hasSerif, hasSerifFamily, hasMonospace, skipLeadingPunctuation, leadingVariable, firstVariableReferences, hasChineseNonSans, chineseFontFamilies, bodyFontFamilies, chineseFamilies, variableReferences, hasBodyFonts, hasFonts });
+  globalThis.SPF = Object.freeze({ writeSettings, mergeDraft, matchRule, FAMILY, CHINESE_FONTS, SYSTEM_FONTS, DEFAULT_TARGETS, PUNCTUATION_TARGETS, SERIF_SHARED_RANGE, CHANNEL, GROUPS, normalize, normalizeFontAliases, fontAlias, weightRange, normalizeWeight, parseDomain, effective, characters, unicodeRange, cssString, localFontSources, prepend, prefix, familyList, familyName, fontNames, punctuationFaces, serifFaces, fontFaces, hasSans, hasSerif, hasSerifFamily, hasMonospace, skipLeadingPunctuation, splitFontShorthand, leadingVariable, firstVariableReferences, hasChineseNonSans, chineseFontFamilies, bodyFontFamilies, chineseFamilies, variableReferences, hasBodyFonts, hasFonts });
 })();

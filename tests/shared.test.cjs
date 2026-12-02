@@ -267,6 +267,28 @@ test("正文带入共用标点时绝对前置并去重，衬线与等宽代码�
   assert.ok(S.prepend('var(--a, Consolas, monospace)', {}).startsWith('var(--a, Consolas, monospace), "Shared Punctuation Font",'));
 });
 
+test("splitFontShorthand 拆分整段变量简写与带字号行高的 font 简写", () => {
+  const plain = value => JSON.parse(JSON.stringify(value));
+  assert.deepEqual(plain(S.splitFontShorthand("var(--dsw-font-markdown-base)")), { kind: "var", variable: { name: "--dsw-font-markdown-base", fallback: null } });
+  assert.deepEqual(plain(S.splitFontShorthand("var(--card-font, 500 12px/17px var(--dsw-font-family))")), {
+    kind: "var", variable: { name: "--card-font", fallback: " 500 12px/17px var(--dsw-font-family)" }
+  });
+  for (const [input, prefix, family] of [
+    ["16px/28px var(--dsw-font-family)", "16px/28px ", "var(--dsw-font-family)"],
+    ["700 24px/34px var(--dsw-font-family)", "700 24px/34px ", "var(--dsw-font-family)"],
+    ["italic 600 16px/28px var(--dsw-font-family)", "italic 600 16px/28px ", "var(--dsw-font-family)"],
+    ["oblique 12deg bold clamp(14px, 1vw, 18px) / 1.5 var(--f), Arial", "oblique 12deg bold clamp(14px, 1vw, 18px) / 1.5 ", "var(--f), Arial"],
+    ["var(--weight) 16px/28px var(--dsw-font-family)", "var(--weight) 16px/28px ", "var(--dsw-font-family)"],
+    ["400 var(--size)/var(--lh) var(--dsw-font-family)", "400 var(--size)/var(--lh) ", "var(--dsw-font-family)"],
+    ['16px "quote-cjk-patch", Inter, sans-serif', "16px ", '"quote-cjk-patch", Inter, sans-serif']
+  ]) {
+    assert.deepEqual(plain(S.splitFontShorthand(input)), { kind: "family", prefix, family }, input);
+  }
+  for (const invalid of ["", "caption", "inherit", "16px", "Arial, sans-serif", "var(--a), Arial"]) {
+    assert.equal(S.splitFontShorthand(invalid), null, invalid);
+  }
+});
+
 test("衬线字体保留完整范围，中文同码标点独立提取", () => {
   const intervals = text => text.split(",").map(item => item.slice(2).split("-").map(x => parseInt(x, 16))).map(([start, end]) => [start, end ?? start]);
   const contains = (ranges, char) => ranges.some(([start, end]) => char.codePointAt(0) >= start && char.codePointAt(0) <= end);

@@ -751,4 +751,66 @@ test("DeepSeek 前置引号补丁与自定义西文栈绝对前置标点，等�
   } finally { await worker.evaluate(settings => chrome.storage.local.set({ settings }), saved); }
 });
 
+test("DeepSeek 同款 font 简写变量与多层简写链在真实 MV3 中绝对前置标点并保留字号行高", async () => {
+  const worker = context.serviceWorkers()[0], saved = await worker.evaluate(async () => (await chrome.storage.local.get("settings")).settings);
+  try {
+    await worker.evaluate(() => chrome.storage.local.set({ settings: { enabled: true, font: "Courier New", groups: ["quotes"], cjkMode: "replace", cjkFont: "PingFang UI SC", cjkWesternFont: "SF Pro Text", siteRules: [] } }));
+    const page = await pageFor("deepseek-font-shorthand", `<style>
+      @font-face { font-family: quote-cjk-patch; src: local("Times New Roman"); unicode-range: U+2018-2019, U+201C-201D; }
+      :root {
+        --dsw-only-shorthand-family: "quote-cjk-patch", "Arial", system-ui, sans-serif;
+        --ds-code-family: Consolas, Monaco, monospace;
+        --ds-serif-family: Georgia, sans-serif;
+      }
+      body {
+        --dsw-font-markdown-base: 16px/28px var(--dsw-only-shorthand-family);
+        --dsw-font-markdown-small: 14px/24px var(--dsw-only-shorthand-family);
+        --dsl-title-font: var(--dsw-font-markdown-base);
+        --dsw-font-code: 13px/20px var(--ds-code-family);
+        --dsw-font-serif: italic 600 18px/30px var(--ds-serif-family);
+      }
+      .ds-markdown { font: var(--dsw-font-markdown-base); }
+      .ds-think .ds-markdown { font: var(--dsw-font-markdown-small); }
+      .ds-title { font: var(--dsl-title-font) !important; }
+      .ds-direct { font: 500 15px/25px var(--dsw-only-shorthand-family); }
+      .ds-fallback { font: var(--missing-card-font, 600 12px/18px var(--dsw-only-shorthand-family)); }
+      .ds-code-shorthand { font: var(--dsw-font-code); }
+      .ds-serif-shorthand { font: var(--dsw-font-serif); }
+    </style>
+    <div class=ds-markdown id=md-base>ABC“”</div>
+    <div class=ds-think><div class=ds-markdown id=md-small>ABC“”</div></div>
+    <div class=ds-title id=md-title>ABC“”</div>
+    <div class=ds-direct id=md-direct>ABC“”</div>
+    <div class=ds-fallback id=md-fallback>ABC“”</div>
+    <div class=ds-code-shorthand id=md-code>ABC“”</div>
+    <div class=ds-serif-shorthand id=md-serif>ABC“”</div>`);
+    await configured(page);
+    await page.waitForFunction(() => getComputedStyle(document.getElementById("md-base")).fontFamily.startsWith('"Shared Punctuation Font"'));
+    for (const selector of ["#md-base", "#md-small", "#md-title", "#md-direct", "#md-fallback"]) {
+      assert.ok((await page.locator(selector).evaluate(node => getComputedStyle(node).fontFamily)).startsWith('"Shared Punctuation Font"'), selector);
+      await splitFonts(page, selector, "Arial");
+    }
+    assert.deepEqual(await page.locator("#md-base").evaluate(node => ({ size: getComputedStyle(node).fontSize, line: getComputedStyle(node).lineHeight })), { size: "16px", line: "28px" });
+    assert.deepEqual(await page.locator("#md-small").evaluate(node => ({ size: getComputedStyle(node).fontSize, line: getComputedStyle(node).lineHeight })), { size: "14px", line: "24px" });
+    assert.deepEqual(await page.locator("#md-direct").evaluate(node => ({ weight: getComputedStyle(node).fontWeight, size: getComputedStyle(node).fontSize, line: getComputedStyle(node).lineHeight })), { weight: "500", size: "15px", line: "25px" });
+    assert.deepEqual(await page.locator("#md-fallback").evaluate(node => ({ weight: getComputedStyle(node).fontWeight, size: getComputedStyle(node).fontSize, line: getComputedStyle(node).lineHeight })), { weight: "600", size: "12px", line: "18px" });
+    assert.ok((await page.locator("#md-code").evaluate(node => getComputedStyle(node).fontFamily)).startsWith("Consolas,"));
+    assert.deepEqual(await fonts(page, "#md-code"), [{ family: "Consolas", glyphs: 5 }]);
+    assert.ok((await page.locator("#md-serif").evaluate(node => getComputedStyle(node).fontFamily)).startsWith("Georgia,"));
+    await splitFonts(page, "#md-serif", "Georgia");
+    // 原简写变量本身保持不变，动态修改后立即同步。
+    assert.equal(await page.evaluate(() => document.styleSheets[0].cssRules[2].style.getPropertyValue("--dsw-font-markdown-base")), "16px/28px var(--dsw-only-shorthand-family)");
+    await page.evaluate(() => document.body.style.setProperty("--dsw-font-markdown-base", "20px/32px Georgia, sans-serif"));
+    await page.waitForFunction(() => getComputedStyle(document.getElementById("md-base")).fontFamily.startsWith("Georgia,"));
+    await splitFonts(page, "#md-base", "Georgia");
+    assert.equal(await page.locator("#md-base").evaluate(node => getComputedStyle(node).fontSize), "20px");
+    // 停用后恢复 font 简写及其 !important 优先级，清理全部辅助镜像变量。
+    await worker.evaluate(async () => { const { settings } = await chrome.storage.local.get("settings"); await chrome.storage.local.set({ settings: { ...settings, enabled: false } }); });
+    await page.waitForFunction(() => document.styleSheets[0].cssRules[5].style.getPropertyValue("font") === "var(--dsl-title-font)");
+    assert.equal(await page.evaluate(() => document.styleSheets[0].cssRules[5].style.getPropertyPriority("font")), "important");
+    assert.equal(await page.evaluate(() => document.styleSheets[0].cssRules[3].style.getPropertyValue("font")), "var(--dsw-font-markdown-base)");
+    assert.equal(await page.evaluate(() => [...document.styleSheets[0].cssRules].some(rule => rule.style && [...rule.style].some(name => name.startsWith("--spf-head-")))), false);
+  } finally { await worker.evaluate(settings => chrome.storage.local.set({ settings }), saved); }
+});
+
 test("页面没有扩展运行错误", () => { assert.deepEqual(errors, []); });

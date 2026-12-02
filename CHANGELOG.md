@@ -2,6 +2,12 @@
 
 根据 Git 提交、版本标签及 GitHub Release 记录整理。版本标题链接到对应 Release，日期采用首次发布时的北京时间；同版本安装包的后续更新另行标注日期。
 
+## [v1.7.2](https://github.com/Speechlessmanbilibili/chinese-western-font-replacer/releases/tag/v1.7.2)（2026-12-02）
+
+- 支持解析和处理含 `var()` 的 CSS `font` 简写声明与多层简写变量链（如 DeepSeek 官网 `.ds-markdown` 使用的 `font: var(--dsw-font-markdown-base)` 与 `16px/28px var(--dsw-font-family)`），修复正文与思考区 `Shared Punctuation Font` 未前置导致 `quote-cjk-patch` 仍以半宽渲染弯引号的问题。
+- 简写变量使用独立镜像，不改写网站原有简写变量；完整保留 `font-weight`、`font-size`、`line-height` 与 `!important` 优先级，同时对简写中的衬线与等宽代码字体继续跳过标点前置。
+- 停用扩展或移除样式表后完整恢复 `font` 简写声明并清理辅助镜像变量。
+
 ## [v1.7.1](https://github.com/Speechlessmanbilibili/chinese-western-font-replacer/releases/tag/v1.7.1)（2026-12-02）
 
 - 非衬线且非等宽代码声明带入 `Shared Punctuation Font` 时，将其绝对前置到 `font-family` 列表首位并去重，适配 DeepSeek 官网的 `quote-cjk-patch` 等前置引号替换字体及自定义西文字体栈。

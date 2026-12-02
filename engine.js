@@ -10,6 +10,7 @@
   const opaqueSheets = new WeakMap();
   const opaqueMedia = new WeakMap();
   const snapshots = new Map();
+  const shorthandSnapshots = new Map();
   const watchedStyles = new WeakSet();
   const sheetStyles = new WeakMap();
   const resourceSheets = new WeakMap();
@@ -21,6 +22,7 @@
   const headPrefix = "--spf-head-" + Math.random().toString(36).slice(2) + "-";
   let variableTimer = 0;
   let trackedVariables = new Set();
+  let shorthandTargets = new Set();
   let propertySheet = null;
   let propertyDefinitions = new Map();
   const scriptProperties = new Map();
@@ -47,6 +49,11 @@
     try { setProperty.call(style, "font-family", value, priority); }
     finally { writing = false; }
   }
+  function writeShorthand(style, value, priority) {
+    writing = true;
+    try { setProperty.call(style, "font", value, priority); }
+    finally { writing = false; }
+  }
   const blockedFont = cssString(headPrefix + "no-body-font");
   const blockKey = name => "\0" + name;
   const blockName = name => headName(blockKey(name));
@@ -56,6 +63,33 @@
   // 非首项变量引用需要在运行时判断衬线与等宽阻断时，使用独立阻断镜像键。
   const punctBlockKey = name => "\x02" + name;
   const punctBlockName = name => headName(punctBlockKey(name));
+  // 整段由 var() 构成的 font 简写使用独立镜像键，不改写原简写变量本身。
+  const shorthandKey = name => "\x03" + name;
+  const shorthandName = name => headName(shorthandKey(name));
+  const activeShorthand = name => shorthandTargets.has(name) ? shorthandName(name) : null;
+  function inspectShorthand(value, vars, families) {
+    let current = value;
+    while (current) {
+      const parsed = SPF.splitFontShorthand(current);
+      if (!parsed) return;
+      if (parsed.kind === "family") { families.push(parsed.family); return; }
+      vars.add(parsed.variable.name);
+      current = parsed.variable.fallback;
+    }
+  }
+  function shorthandValue(value, mirrorShorthand = null) {
+    const parsed = SPF.splitFontShorthand(value);
+    if (!parsed) return value;
+    if (parsed.kind === "family") {
+      const modified = fontValue(parsed.family, true, true);
+      return modified === parsed.family ? value : parsed.prefix + modified;
+    }
+    const { name, fallback } = parsed.variable;
+    const target = mirrorShorthand?.(name) || name;
+    const nextFallback = fallback === null ? "" : "," + shorthandValue(fallback, mirrorShorthand);
+    if (target === name && (fallback === null || nextFallback === "," + fallback)) return value;
+    return "var(" + target + nextFallback + ")";
+  }
   function blockedFallback(value, fallback = "", target = blockName) {
     const names = [...SPF.variableReferences(value)];
     return names.reduceRight((tail, name) => "var(" + target(name) + (tail ? ", " + tail : "") + ")", fallback);
@@ -121,7 +155,7 @@
     }
     return result;
   }
-  function updatePropertyAliases(headReferences, liftHeadReferences, references, punctBlockReferences) {
+  function updatePropertyAliases(headReferences, liftHeadReferences, references, punctBlockReferences, shorthandReferences) {
     const output = [];
     for (const [name, definitions] of propertyDefinitions) for (const entry of definitions.variants) {
       const universal = entry.syntax === "*";
@@ -129,7 +163,8 @@
         [headReferences.has(name), headName(name), entry.initialValue == null ? null : universal ? fontValue(entry.initialValue, true, false, false) : entry.initialValue, entry.syntax === "*" ? "*" : entry.syntax],
         [liftHeadReferences.has(name), liftName(name), entry.initialValue == null ? null : universal ? fontValue(entry.initialValue, true, false, true) : entry.initialValue, entry.syntax === "*" ? "*" : entry.syntax],
         [references.has(name), blockName(name), entry.initialValue == null ? null : blockValue(entry.initialValue), "*"],
-        [punctBlockReferences.has(name), punctBlockName(name), entry.initialValue == null ? null : punctBlockValue(entry.initialValue), "*"]
+        [punctBlockReferences.has(name), punctBlockName(name), entry.initialValue == null ? null : punctBlockValue(entry.initialValue), "*"],
+        [shorthandReferences.has(name), shorthandName(name), entry.initialValue == null ? null : universal ? shorthandValue(entry.initialValue, activeShorthand) : entry.initialValue, entry.syntax === "*" ? "*" : entry.syntax]
       ]) {
         if (!needed) continue;
         let css = "@property " + alias + " { syntax: " + cssString(syntax) + "; inherits: " + entry.inherits + ";"
@@ -151,6 +186,11 @@
   }
   function originalFont(style) {
     const value = style.getPropertyValue("font-family"), saved = snapshots.get(style);
+    return saved?.modified === value ? saved.value : value;
+  }
+  function originalShorthand(style) {
+    if (style.getPropertyValue("font-family")) return "";
+    const value = style.getPropertyValue("font"), saved = shorthandSnapshots.get(style);
     return saved?.modified === value ? saved.value : value;
   }
   function originalVariable(style, name) {
@@ -175,6 +215,35 @@
     }
     if (!mirrorSnapshots.get(style)?.size) mirrorSnapshots.delete(style);
   }
+  function patchShorthand(style, owner = null, refreshVariables = false) {
+    const current = style.getPropertyValue("font");
+    const saved = shorthandSnapshots.get(style);
+    const owned = saved?.modified === current;
+    if (owned) saved.priority = style.getPropertyPriority("font");
+    if (owned && !refreshVariables) {
+      if (owner && shorthandSnapshots.has(style)) {
+        shorthandSnapshots.get(style).owner = owner;
+        if (owner instanceof Element) inlineStyles.set(owner, style);
+      }
+      return;
+    }
+    const value = owned ? saved.value : current;
+    if (!value || !SPF.variableReferences(value).size) { shorthandSnapshots.delete(style); return; }
+    const modified = shorthandValue(value, activeShorthand);
+    if (modified === current || owned && modified === saved.proposed) { if (modified === value) shorthandSnapshots.delete(style); return; }
+    const priority = owned ? saved.priority : style.getPropertyPriority("font");
+    if (modified === value) shorthandSnapshots.delete(style);
+    else shorthandSnapshots.set(style, { value, priority, modified, proposed: modified, owner: owner || saved?.owner });
+    if (owner instanceof Element) inlineStyles.set(owner, style);
+    const sheet = style.parentRule?.parentStyleSheet;
+    if (sheet) {
+      if (!sheetStyles.has(sheet)) sheetStyles.set(sheet, new Set());
+      sheetStyles.get(sheet).add(style);
+    }
+    writeShorthand(style, modified, priority);
+    if (shorthandSnapshots.has(style)) shorthandSnapshots.get(style).modified = style.getPropertyValue("font");
+    if (variableSources.has(style)) variableSources.get(style).signature = style.cssText;
+  }
   function patchStyle(style, owner = null, refreshVariables = false) {
     if (!active || writing || !style || style.parentRule?.type === CSSRule.FONT_FACE_RULE) return;
     trackVariables(style, owner);
@@ -189,6 +258,12 @@
       }
     }
     const current = style.getPropertyValue("font-family");
+    if (!current) {
+      snapshots.delete(style);
+      patchShorthand(style, owner, refreshVariables);
+      return;
+    }
+    shorthandSnapshots.delete(style);
     const saved = snapshots.get(style);
     const owned = saved?.modified === current;
     if (owned) saved.priority = style.getPropertyPriority("font-family");
@@ -232,7 +307,7 @@
     if (previous?.signature === text) { if (owner) previous.owner = owner; return; }
     const variables = Array.from({ length: style.length }, (_, i) => style.item(i)).filter(name => name.startsWith("--") && !name.startsWith(headPrefix));
     const values = new Map(variables.map(name => [name, style.getPropertyValue(name)]));
-    const fontKey = [...SPF.variableReferences(originalFont(style))].sort().join("\0");
+    const fontKey = [...new Set([...SPF.variableReferences(originalFont(style)), ...SPF.variableReferences(originalShorthand(style))])].sort().join("\0");
     const changed = previous ? previous.fontKey !== fontKey || [...new Set([...previous.variables, ...variables])].some(name => trackedVariables.has(name) && previous.values.get(name) !== values.get(name)) : Boolean(fontKey) || variables.some(name => trackedVariables.has(name));
     variableSources.set(style, { signature: text, variables, values, fontKey, owner: owner || previous?.owner });
     if (changed && !variableTimer) variableTimer = setTimeout(updateVariables, 0);
@@ -245,10 +320,13 @@
     const headReferences = new Set();
     const liftHeadReferences = new Set();
     const punctBlockReferences = new Set();
+    const shorthandReferences = new Set();
     const punctuationEnabled = Boolean(SPF.unicodeRange(config));
     const liftEnabled = punctuationEnabled && config.cjkMode !== "off";
     const headGraph = new Map();
     const graph = new Map();
+    const shorthandGraph = new Map();
+    const fontTargets = [];
     const rootInline = document.documentElement?.style;
     function overriddenAtRoot(style, name) {
       if (!rootInline?.getPropertyValue(name)) return false;
@@ -259,8 +337,13 @@
       if (sheet?.ownerNode?.getRootNode() !== document && !document.adoptedStyleSheets.includes(sheet)) return false;
       return style.getPropertyPriority(name) !== "important" || rootInline.getPropertyPriority(name) === "important";
     }
-    for (const [style, source] of variableSources) {
-      const font = originalFont(style);
+    const propagate = (set, edges) => {
+      const queue = [...set];
+      for (let i = 0; i < queue.length; i++) for (const next of edges.get(queue[i]) || []) {
+        if (!set.has(next)) { set.add(next); queue.push(next); }
+      }
+    };
+    const collectFontTarget = font => {
       const refs = SPF.variableReferences(font);
       for (const name of refs) references.add(name);
       if (punctuationEnabled) {
@@ -274,22 +357,48 @@
           for (const name of leading) headReferences.add(name);
         }
       }
+    };
+    for (const [style, source] of variableSources) {
+      const font = originalFont(style);
+      if (font) fontTargets.push(font);
+      const shorthand = originalShorthand(style);
+      if (shorthand) inspectShorthand(shorthand, shorthandReferences, fontTargets);
       for (const name of source.variables) {
         if (overriddenAtRoot(style, name)) continue;
+        const original = originalVariable(style, name);
         if (!graph.has(name)) graph.set(name, new Set());
-        for (const next of SPF.variableReferences(originalVariable(style, name))) graph.get(name).add(next);
+        for (const next of SPF.variableReferences(original)) graph.get(name).add(next);
         if (!headGraph.has(name)) headGraph.set(name, new Set());
-        for (const next of SPF.firstVariableReferences(originalVariable(style, name))) headGraph.get(name).add(next);
+        for (const next of SPF.firstVariableReferences(original)) headGraph.get(name).add(next);
+        const nextShorthands = new Set();
+        inspectShorthand(original, nextShorthands, []);
+        if (nextShorthands.size) {
+          if (!shorthandGraph.has(name)) shorthandGraph.set(name, new Set());
+          for (const next of nextShorthands) shorthandGraph.get(name).add(next);
+        }
       }
     }
-    const propagate = (set, edges) => {
-      const queue = [...set];
-      for (let i = 0; i < queue.length; i++) for (const next of edges.get(queue[i]) || []) {
-        if (!set.has(next)) { set.add(next); queue.push(next); }
+    propagate(shorthandReferences, shorthandGraph);
+    const definedShorthands = new Set();
+    if (shorthandReferences.size) {
+      for (const [style, source] of variableSources) for (const name of source.variables) {
+        if (!shorthandReferences.has(name)) continue;
+        definedShorthands.add(name);
+        if (overriddenAtRoot(style, name)) continue;
+        inspectShorthand(originalVariable(style, name), new Set(), fontTargets);
       }
-    };
+      for (const [name, definitions] of propertyDefinitions) {
+        if (!shorthandReferences.has(name)) continue;
+        definedShorthands.add(name);
+        for (const entry of definitions.variants) {
+          if (entry.initialValue != null) inspectShorthand(entry.initialValue, new Set(), fontTargets);
+        }
+      }
+    }
+    shorthandTargets = definedShorthands;
+    for (const font of fontTargets) collectFontTarget(font);
     propagate(references, graph);
-    trackedVariables = references;
+    trackedVariables = new Set([...references, ...shorthandReferences]);
     propagate(liftHeadReferences, headGraph);
     if (liftHeadReferences.size) {
       for (const [style, source] of variableSources) for (const name of source.variables) {
@@ -307,13 +416,15 @@
     for (const name of headReferences) headName(name);
     for (const name of liftHeadReferences) liftName(name);
     for (const name of punctBlockReferences) punctBlockName(name);
-    updatePropertyAliases(headReferences, liftHeadReferences, config.cjkMode !== "off" ? references : new Set(), punctBlockReferences);
+    for (const name of definedShorthands) shorthandName(name);
+    updatePropertyAliases(headReferences, liftHeadReferences, config.cjkMode !== "off" ? references : new Set(), punctBlockReferences, definedShorthands);
     for (const [style, source] of variableSources) {
       const neededMirrors = new Set(source.variables.flatMap(name => [
         ...(headReferences.has(name) ? [name] : []),
         ...(liftHeadReferences.has(name) ? [liftKey(name)] : []),
         ...(config.cjkMode !== "off" && references.has(name) ? [blockKey(name)] : []),
-        ...(punctBlockReferences.has(name) ? [punctBlockKey(name)] : [])
+        ...(punctBlockReferences.has(name) ? [punctBlockKey(name)] : []),
+        ...(definedShorthands.has(name) ? [shorthandKey(name)] : [])
       ]));
       releaseMirrors(style, neededMirrors);
       for (const [name, saved] of variableSnapshots.get(style) || []) if (!references.has(name)) {
@@ -345,12 +456,13 @@
       // 辅助声明与原变量处于相同位置，浏览器负责作用域、继承、媒体和交互状态。
       for (const key of neededMirrors) {
         const prefixCode = key.charCodeAt(0);
-        const blocked = prefixCode === 0, lifted = prefixCode === 1, punctBlocked = prefixCode === 2;
-        const name = blocked || lifted || punctBlocked ? key.slice(1) : key;
+        const blocked = prefixCode === 0, lifted = prefixCode === 1, punctBlocked = prefixCode === 2, shorthandMirror = prefixCode === 3;
+        const name = blocked || lifted || punctBlocked || shorthandMirror ? key.slice(1) : key;
         const original = originalVariable(style, name), definition = propertyDefinitions.get(name);
         const modified = blocked ? blockValue(original)
           : punctBlocked ? punctBlockValue(original)
           : definition && definition.syntax !== "*" ? original
+          : shorthandMirror ? shorthandValue(original, activeShorthand)
           : fontValue(original, true, false, lifted);
         const target = headName(key), priority = style.getPropertyPriority(name);
         const current = style.getPropertyValue(target);
@@ -373,6 +485,9 @@
     const saved = snapshots.get(style);
     if (saved && style.getPropertyValue("font-family") === saved.modified) write(style, saved.value, saved.priority);
     snapshots.delete(style);
+    const savedShorthand = shorthandSnapshots.get(style);
+    if (savedShorthand && style.getPropertyValue("font") === savedShorthand.modified) writeShorthand(style, savedShorthand.value, savedShorthand.priority);
+    shorthandSnapshots.delete(style);
     releaseMirrors(style);
     for (const [name, entry] of variableSnapshots.get(style) || []) if (style.getPropertyValue(name) === entry.modified) {
       writing = true;
@@ -740,6 +855,10 @@
       if (style.getPropertyValue("font-family") === saved.modified) write(style, saved.value, saved.priority);
     }
     snapshots.clear();
+    for (const [style, saved] of shorthandSnapshots) {
+      if (style.getPropertyValue("font") === saved.modified) writeShorthand(style, saved.value, saved.priority);
+    }
+    shorthandSnapshots.clear();
     for (const style of [...mirrorSnapshots.keys()]) releaseMirrors(style);
     headNames.clear();
     for (const [style, variables] of variableSnapshots) for (const [name, saved] of variables) if (style.getPropertyValue(name) === saved.modified) {
@@ -749,6 +868,7 @@
     }
     variableSources.clear(); variableSnapshots.clear();
     trackedVariables = new Set();
+    shorthandTargets = new Set();
     propertySheet?.remove(); propertySheet = null;
     propertyDefinitions.clear();
     for (const node of [...clones.keys()]) restoreClone(node);
@@ -787,6 +907,7 @@
   CSSStyleDeclaration.prototype.removeProperty = function (name) {
     const result = removeProperty.apply(this, arguments);
     if (!writing && (typeof name === "string" ? /^(?:font|font-family)$/i.test(name) : snapshots.get(this)?.modified !== this.getPropertyValue("font-family"))) snapshots.delete(this);
+    if (!writing && (typeof name === "string" ? /^(?:font|font-family)$/i.test(name) : shorthandSnapshots.get(this)?.modified !== this.getPropertyValue("font"))) shorthandSnapshots.delete(this);
     if (!writing && active && SPF.hasFonts(config) && (typeof name !== "string" || /^(?:font|font-family)$/i.test(name) || name.startsWith("--"))) trackVariables(this, null);
     return result;
   };
